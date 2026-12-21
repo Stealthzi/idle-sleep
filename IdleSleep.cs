@@ -19,8 +19,8 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Idle Sleep")]
 [assembly: AssemblyProduct("Idle Sleep")]
-[assembly: AssemblyVersion("2.3.0.0")]
-[assembly: AssemblyFileVersion("2.3.0.0")]
+[assembly: AssemblyVersion("2.6.4.0")]
+[assembly: AssemblyFileVersion("2.6.4.0")]
 
 static class Program
 {
@@ -83,6 +83,8 @@ static class Native
     [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int processId);
     [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr hIcon);
     [DllImport("kernel32.dll")] public static extern uint GetTickCount();
+    // Milliseconds since Windows started, counting sleep and hibernation too. Changing the clock never moves it.
+    [DllImport("kernel32.dll")] public static extern ulong GetTickCount64();
     [DllImport("kernel32.dll")] public static extern IntPtr GetCurrentProcess();
     [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
     [DllImport("powrprof.dll", SetLastError = true)]
@@ -100,13 +102,30 @@ static class Native
     public struct XINPUT_STATE { public uint dwPacketNumber; public XINPUT_GAMEPAD Gamepad; }
     [DllImport("xinput1_4.dll")] public static extern uint XInputGetState(uint index, out XINPUT_STATE state);
 
-    public delegate IntPtr HookProc(int code, IntPtr wParam, IntPtr lParam);
     [StructLayout(LayoutKind.Sequential)]
     public struct MSG { public IntPtr hwnd; public uint message; public IntPtr wParam; public IntPtr lParam; public uint time; public int ptX; public int ptY; }
-    [DllImport("user32.dll", SetLastError = true)]
-    public static extern IntPtr SetWindowsHookEx(int idHook, HookProc proc, IntPtr hMod, uint threadId);
-    [DllImport("user32.dll")] public static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] public static extern int GetMessage(out MSG msg, IntPtr hwnd, uint min, uint max);
+    [DllImport("user32.dll")] public static extern IntPtr DispatchMessage(ref MSG msg);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr CreateWindowEx(uint exStyle, string cls, string name, uint style, int x, int y, int w, int h,
+        IntPtr parent, IntPtr menu, IntPtr inst, IntPtr param);
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RAWINPUTDEVICE { public ushort usUsagePage; public ushort usUsage; public uint dwFlags; public IntPtr hwndTarget; }
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool RegisterRawInputDevices(RAWINPUTDEVICE[] devices, uint count, uint size);
+    [DllImport("user32.dll")]
+    public static extern uint GetRawInputData(IntPtr hRaw, uint command, IntPtr data, ref uint size, uint headerSize);
+    [DllImport("user32.dll")]
+    public static extern uint GetRawInputDeviceInfo(IntPtr hDevice, uint command, IntPtr data, ref uint size);
+    [DllImport("hid.dll")] public static extern int HidP_GetCaps(IntPtr ppd, byte[] caps);
+    [DllImport("hid.dll")] public static extern int HidP_GetValueCaps(int reportType, byte[] caps, ref ushort length, IntPtr ppd);
+    [DllImport("hid.dll")]
+    public static extern int HidP_GetUsageValue(int reportType, ushort page, ushort link, ushort usage, out uint value,
+        IntPtr ppd, IntPtr report, uint reportLength);
+    [DllImport("hid.dll")] public static extern uint HidP_MaxUsageListLength(int reportType, ushort page, IntPtr ppd);
+    [DllImport("hid.dll")]
+    public static extern int HidP_GetUsages(int reportType, ushort page, ushort link, ushort[] usages, ref uint length,
+        IntPtr ppd, IntPtr report, uint reportLength);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr GetModuleHandle(string name);
 
     [StructLayout(LayoutKind.Sequential, Pack = 4)]
@@ -509,20 +528,179 @@ static class GammaRange
     }
 }
 
+// Windows' own mute switch for the speakers (Core Audio). Muting keeps the volume level as it is,
+// so unmuting brings the sound back exactly as loud as before.
+static class Sound
+{
+    [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class MMDeviceEnumerator { }
+
+    [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDeviceEnumerator
+    {
+        int EnumAudioEndpoints(int dataFlow, int stateMask, out IntPtr devices);
+        int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice device);
+        int GetDevice([MarshalAs(UnmanagedType.LPWStr)] string id, out IMMDevice device);
+    }
+
+    [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDevice
+    {
+        int Activate(ref Guid iid, int clsCtx, IntPtr activationParams, [MarshalAs(UnmanagedType.IUnknown)] out object iface);
+        int OpenPropertyStore(int access, out IntPtr properties);
+        int GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
+        int GetState(out int state);
+    }
+
+    [ComImport, Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IAudioEndpointVolume
+    {
+        int RegisterControlChangeNotify(IntPtr notify);
+        int UnregisterControlChangeNotify(IntPtr notify);
+        int GetChannelCount(out uint count);
+        int SetMasterVolumeLevel(float db, ref Guid context);
+        int SetMasterVolumeLevelScalar(float level, ref Guid context);
+        int GetMasterVolumeLevel(out float db);
+        int GetMasterVolumeLevelScalar(out float level);
+        int SetChannelVolumeLevel(uint channel, float db, ref Guid context);
+        int SetChannelVolumeLevelScalar(uint channel, float level, ref Guid context);
+        int GetChannelVolumeLevel(uint channel, out float db);
+        int GetChannelVolumeLevelScalar(uint channel, out float level);
+        int SetMute([MarshalAs(UnmanagedType.Bool)] bool mute, ref Guid context);
+        int GetMute([MarshalAs(UnmanagedType.Bool)] out bool mute);
+    }
+
+    // The default speakers (id = null) or the ones with this id; null if there are none.
+    static IAudioEndpointVolume Endpoint(string id, out string foundId)
+    {
+        foundId = null;
+        try
+        {
+            var en = (IMMDeviceEnumerator)new MMDeviceEnumerator();
+            IMMDevice dev;
+            int hr = string.IsNullOrEmpty(id) ? en.GetDefaultAudioEndpoint(0 /* render */, 1 /* multimedia */, out dev)
+                                              : en.GetDevice(id, out dev);
+            if (hr != 0 || dev == null) return null;
+            dev.GetId(out foundId);
+            Guid iid = typeof(IAudioEndpointVolume).GUID;
+            object o;
+            if (dev.Activate(ref iid, 23 /* CLSCTX_ALL */, IntPtr.Zero, out o) != 0) return null;
+            return o as IAudioEndpointVolume;
+        }
+        catch { return null; }
+    }
+
+    // Mutes the default speakers if they are not muted already. Returns their id, or null if nothing was muted.
+    public static string MuteDefault()
+    {
+        string id;
+        var v = Endpoint(null, out id);
+        if (v == null || id == null) return null;
+        try
+        {
+            bool muted;
+            if (v.GetMute(out muted) != 0 || muted) return null; // already muted (by you): leave it alone
+            Guid ctx = Guid.Empty;
+            return v.SetMute(true, ref ctx) == 0 ? id : null;
+        }
+        catch { return null; }
+    }
+
+    // Unmutes the speakers with this id, if they are still muted.
+    public static bool Unmute(string id)
+    {
+        string found;
+        var v = Endpoint(id, out found);
+        if (v == null) return false;
+        try
+        {
+            bool muted;
+            if (v.GetMute(out muted) != 0 || !muted) return false;
+            Guid ctx = Guid.Empty;
+            return v.SetMute(false, ref ctx) == 0;
+        }
+        catch { return false; }
+    }
+
+    public static bool IsMuted(string id)
+    {
+        string found;
+        var v = Endpoint(id, out found);
+        bool muted = false;
+        try { if (v != null) v.GetMute(out muted); } catch { }
+        return muted;
+    }
+}
+
 // What Idle Sleep has learned about when you like the night light, kept in IdleSleep-nightlight.txt.
 // Times are counted from the start of "your day" (the first use after 5+ hours away), never from the
-// clock, so the PC's time zone does not matter. Moments are stored as UTC ticks (0 = none).
+// time of day. Moments are on Idle Sleep's own clock (see Now), in 100 ns steps (0 = none).
 class NightPlan
 {
     public long DayStart, LastUse, FirstOnAt, NoAutoOnDay, NoAutoOffDay, OnTimesDay, LengthsDay;
     public bool On, FirstOnWasAuto;
     // Minutes into your day it was turned on, and minutes it stayed on: the newest last, at most 7.
+    // A length of TillBed means it was still on when your day ended (you went to bed with it on).
     public List<int> OnTimes = new List<int>(), Lengths = new List<int>();
     public const int Keep = 7;
+    public const int TillBed = 1440;
+
+    // Every day it learned something, kept for years: when that day started (own clock), minutes into
+    // the day it came on, and minutes it stayed on (-1 = not that day; TillBed = until bed). Newest last.
+    public class Day { public long Start; public int On = -1, Length = -1; }
+    public List<Day> Days = new List<Day>();
+    public const int KeepDays = 1100; // about 3 years
+
+    // Idle Sleep's own clock. It runs on Windows' running counter, which keeps counting through sleep and
+    // ignores any change to the clock or time zone. Only after a restart (when that counter starts again
+    // from 0) does it read the PC's clock once, to know how long the PC was off.
+    long clockOffset;
+    public long Now() { return (long)Native.GetTickCount64() * 10000L + clockOffset; }
 
     static string FilePath
     {
         get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "IdleSleep-nightlight.txt"); }
+    }
+
+    // Windows adds 1 to this every time it starts (-1 = could not read it).
+    static int BootId()
+    {
+        try
+        {
+            using (var k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters"))
+            {
+                object v = k == null ? null : k.GetValue("BootId");
+                return v is int ? (int)v : -1;
+            }
+        }
+        catch { return -1; }
+    }
+
+    // Where the own clock carries on from. saved = the own clock, Windows' counter, the PC's clock (UTC)
+    // and the boot number when the file was last saved (all 0 for a file from before version 2.4).
+    void StartClock(long saved, long savedTick, long savedUtc, int savedBoot)
+    {
+        long tickNow = (long)Native.GetTickCount64(), utcNow = DateTime.UtcNow.Ticks, clock;
+        int boot = BootId();
+        if (saved <= 0) clock = utcNow; // first run: start at the same point as the clock, so older saves fit
+        else if (tickNow >= savedTick && (boot == savedBoot || boot == -1 || savedBoot == -1))
+            clock = saved + (tickNow - savedTick) * 10000L; // same Windows session: the counter knows exactly
+        else clock = saved + Math.Max(0, utcNow - savedUtc); // restarted since: how long the clock says it was off
+        clockOffset = clock - tickNow * 10000L;
+    }
+
+    // Notes the day you turned it on (on = true, minutes into your day) or how long it stayed on.
+    public Day Today() { return Days.Count > 0 && Days[Days.Count - 1].Start == DayStart ? Days[Days.Count - 1] : null; }
+
+    public void Record(bool on, int minutes)
+    {
+        Day d = Today();
+        if (d == null)
+        {
+            d = new Day { Start = DayStart };
+            Days.Add(d);
+            while (Days.Count > KeepDays) Days.RemoveAt(0);
+        }
+        if (on) d.On = minutes; else d.Length = minutes;
     }
 
     // One per day: a second one on the same day replaces that day's.
@@ -537,20 +715,27 @@ class NightPlan
         day = DayStart;
     }
 
-    public static int Average(List<int> list)
+    // The middle of your recent days (as many above it as below), so one odd day cannot throw it off.
+    // With an even number it takes halfway between the middle two, but if half or more of your days
+    // were "until bed", it is until bed. -1 = nothing learned yet.
+    public static int Middle(List<int> list)
     {
         if (list.Count == 0) return -1;
-        long sum = 0;
-        foreach (int m in list) sum += m;
-        return (int)Math.Round((double)sum / list.Count);
+        var s = new List<int>(list);
+        s.Sort();
+        int n = s.Count, hi = s[n / 2];
+        if (n % 2 == 1 || hi >= TillBed) return hi;
+        return (int)Math.Round((s[n / 2 - 1] + hi) / 2.0);
     }
 
     public static NightPlan Load()
     {
         var p = new NightPlan();
+        long clock = 0, clockTick = 0, clockUtc = 0;
+        int clockBoot = -1;
         try
         {
-            if (!File.Exists(FilePath)) return p;
+            if (!File.Exists(FilePath)) { p.StartClock(0, 0, 0, -1); return p; }
             var bases = new Dictionary<string, ushort[]>();
             foreach (var line in File.ReadAllLines(FilePath))
             {
@@ -570,12 +755,27 @@ class NightPlan
                 else if (key == "LengthsDay" && num) p.LengthsDay = n;
                 else if (key == "OnTimes") p.OnTimes = Numbers(val, 30, 1440);
                 else if (key == "Lengths") p.Lengths = Numbers(val, 5, 1440);
+                else if (key == "Clock" && num) clock = n;
+                else if (key == "ClockTick" && num) clockTick = n;
+                else if (key == "ClockUtc" && num) clockUtc = n;
+                else if (key == "ClockBoot" && num) clockBoot = (int)n;
+                else if (key == "Day")
+                {
+                    // Day=start,on,length
+                    var parts = val.Split(',');
+                    long start;
+                    int on, len;
+                    if (parts.Length == 3 && long.TryParse(parts[0], out start) && int.TryParse(parts[1], out on) && int.TryParse(parts[2], out len))
+                        p.Days.Add(new Day { Start = start, On = on, Length = len });
+                }
                 else if (key.StartsWith("Normal ")) { var r = NightFilter.FromText(val); if (r != null) bases[key.Substring(7)] = r; }
             }
+            while (p.Days.Count > KeepDays) p.Days.RemoveAt(0);
             // The saved normal curves only matter if the screens may still be warm from last time.
             if (p.On) foreach (var kv in bases) NightFilter.Bases[kv.Key] = kv.Value;
         }
         catch { }
+        p.StartClock(clock, clockTick, clockUtc, clockBoot);
         return p;
     }
 
@@ -607,7 +807,13 @@ class NightPlan
                 "OnTimesDay=" + OnTimesDay,
                 "Lengths=" + string.Join(",", Lengths.ConvertAll(x => x.ToString()).ToArray()),
                 "LengthsDay=" + LengthsDay,
+                // Where Idle Sleep's own clock is, so it can carry on after a restart.
+                "Clock=" + Now(),
+                "ClockTick=" + Native.GetTickCount64(),
+                "ClockUtc=" + DateTime.UtcNow.Ticks,
+                "ClockBoot=" + BootId(),
             };
+            foreach (var d in Days) lines.Add("Day=" + d.Start + "," + d.On + "," + d.Length);
             foreach (var kv in NightFilter.Bases) lines.Add("Normal " + kv.Key + "=" + NightFilter.ToText(kv.Value));
             File.WriteAllLines(FilePath, lines.ToArray());
         }
@@ -708,65 +914,186 @@ class Card : FlowLayoutPanel
 }
 
 // Records the last mouse use and the last keyboard use separately.
-// Runs on its own thread so the hooks keep working while the window is busy.
-// Fake input sent by programs (games, controller mappers, anti-AFK tools) and tiny mouse
-// wobbles are not counted; LastIgnored remembers when such input last came in.
+// Uses Raw Input: Windows hands this app a copy of each mouse/keyboard event and never waits
+// for it, so this app can never hold up the pointer (low-level hooks could, if this app paused).
+// Fake input sent by programs (games, controller mappers, anti-AFK tools) has no device and
+// tiny mouse wobbles are not counted; LastIgnored remembers when such input last came in.
+// While someone controls the PC from another computer (RustDesk, Chrome Remote Desktop), that program
+// sends their mouse as fake input, so then the mouse counts (CountSentMouse). Sent keys never count.
 static class InputWatcher
 {
     public static volatile uint LastMouse, LastKey, LastIgnored;
+    public static volatile bool CountSentMouse;
     public static uint StartTick; // LastMouse/LastKey still equal to this = nothing seen since the start
-    static readonly Native.HookProc mouseProc = OnMouse, keyProc = OnKey; // kept alive for the hooks
-    static int mouseX = int.MinValue, mouseY;
+    static int moveX, moveY;                     // relative movement added up since the last counted move
+    static int absX = int.MinValue, absY;        // last counted position for absolute (tablet/remote) mice
+    static IntPtr buf = IntPtr.Zero;
+    const int BufSize = 4096; // room for a controller's reports too
 
     public static void Start()
     {
         LastMouse = LastKey = LastIgnored = StartTick = Native.GetTickCount();
-        var t = new Thread(Run) { IsBackground = true, Name = "InputWatcher", Priority = ThreadPriority.Highest };
+        var t = new Thread(Run) { IsBackground = true, Name = "InputWatcher" };
         t.Start();
     }
 
     static void Run()
     {
-        IntPtr mod = Native.GetModuleHandle(null), mouseHook = IntPtr.Zero, keyHook = IntPtr.Zero;
-        // Windows quietly drops these hooks if the PC is ever too busy to answer in time (a heavy game),
-        // so they are put back every minute.
-        Native.SetTimer(IntPtr.Zero, IntPtr.Zero, 60000, IntPtr.Zero);
+        buf = Marshal.AllocHGlobal(BufSize);
+        // A message-only window to receive WM_INPUT; INPUTSINK = get input even when not in front.
+        IntPtr wnd = Native.CreateWindowEx(0, "STATIC", "IdleSleepInput", 0, 0, 0, 0, 0, new IntPtr(-3) /* HWND_MESSAGE */,
+            IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+        var devs = new Native.RAWINPUTDEVICE[2];
+        devs[0].usUsagePage = 1; devs[0].usUsage = 2; devs[0].dwFlags = 0x100; devs[0].hwndTarget = wnd; // mouse
+        devs[1].usUsagePage = 1; devs[1].usUsage = 6; devs[1].dwFlags = 0x100; devs[1].hwndTarget = wnd; // keyboard
+        if (wnd == IntPtr.Zero || !Native.RegisterRawInputDevices(devs, 2, (uint)Marshal.SizeOf(typeof(Native.RAWINPUTDEVICE))))
+            return; // the main timer still sees use through GetLastInputInfo
+        // Other controllers (PlayStation and the like, which the Xbox-only XInput cannot see): joysticks and gamepads.
+        var pads = new Native.RAWINPUTDEVICE[2];
+        pads[0].usUsagePage = 1; pads[0].usUsage = 4; pads[0].dwFlags = 0x100; pads[0].hwndTarget = wnd;
+        pads[1].usUsagePage = 1; pads[1].usUsage = 5; pads[1].dwFlags = 0x100; pads[1].hwndTarget = wnd;
+        try { Native.RegisterRawInputDevices(pads, 2, (uint)Marshal.SizeOf(typeof(Native.RAWINPUTDEVICE))); } catch { }
         Native.MSG msg;
-        do
+        while (Native.GetMessage(out msg, IntPtr.Zero, 0, 0) > 0)
         {
-            if (mouseHook != IntPtr.Zero) Native.UnhookWindowsHookEx(mouseHook);
-            if (keyHook != IntPtr.Zero) Native.UnhookWindowsHookEx(keyHook);
-            mouseHook = Native.SetWindowsHookEx(14 /* WH_MOUSE_LL */, mouseProc, mod, 0);
-            keyHook = Native.SetWindowsHookEx(13 /* WH_KEYBOARD_LL */, keyProc, mod, 0);
-            while (Native.GetMessage(out msg, IntPtr.Zero, 0, 0) > 0 && msg.message != 0x0113 /* WM_TIMER */) { }
-        } while (msg.message == 0x0113);
+            if (msg.message == 0x00FF /* WM_INPUT */) OnInput(msg.lParam);
+            Native.DispatchMessage(ref msg); // lets Windows free the input data
+        }
     }
 
-    static IntPtr OnMouse(int code, IntPtr wParam, IntPtr lParam)
+    static void OnInput(IntPtr hRaw)
     {
-        if (code >= 0)
+        uint size = BufSize;
+        int hdr = 8 + 2 * IntPtr.Size; // RAWINPUTHEADER
+        if (Native.GetRawInputData(hRaw, 0x10000003 /* RID_INPUT */, buf, ref size, (uint)hdr) == unchecked((uint)-1)) return;
+        uint type = (uint)Marshal.ReadInt32(buf, 0);
+        bool sent = Marshal.ReadIntPtr(buf, 8) == IntPtr.Zero; // no device = sent by a program
+        uint now = Native.GetTickCount();
+        if (type == 1) // keyboard
         {
-            uint now = Native.GetTickCount();
-            int x = Marshal.ReadInt32(lParam, 0), y = Marshal.ReadInt32(lParam, 4);
-            int flags = Marshal.ReadInt32(lParam, 12);
-            bool move = (int)wParam == 0x0200; // WM_MOUSEMOVE
-            if ((flags & 0x3) != 0) LastIgnored = now; // sent by a program
-            else if (move && mouseX != int.MinValue && Math.Abs(x - mouseX) < 3 && Math.Abs(y - mouseY) < 3) LastIgnored = now;
-            else { LastMouse = now; mouseX = x; mouseY = y; }
+            if (sent) LastIgnored = now; else LastKey = now;
+            return;
         }
-        return Native.CallNextHookEx(IntPtr.Zero, code, wParam, lParam);
+        if (type == 2) // other controller
+        {
+            if (!sent) { try { OnPad(Marshal.ReadIntPtr(buf, 8), hdr, size); } catch { } }
+            return;
+        }
+        if (type != 0) return; // mouse only from here
+        if (sent && !CountSentMouse) { LastIgnored = now; return; }
+        int flags = Marshal.ReadInt16(buf, hdr) & 0xFFFF;
+        int buttons = Marshal.ReadInt16(buf, hdr + 4) & 0xFFFF;
+        int x = Marshal.ReadInt32(buf, hdr + 12), y = Marshal.ReadInt32(buf, hdr + 16);
+        if (buttons != 0) { LastMouse = now; moveX = moveY = 0; return; } // clicks and wheel always count
+        bool moved;
+        if ((flags & 1) != 0) // MOUSE_MOVE_ABSOLUTE: 0..65535 across the screen; ~100 is about 3 pixels
+        {
+            moved = absX == int.MinValue || Math.Abs(x - absX) >= 100 || Math.Abs(y - absY) >= 100;
+            if (moved) { absX = x; absY = y; }
+        }
+        else
+        {
+            moveX += x; moveY += y;
+            moved = Math.Abs(moveX) >= 3 || Math.Abs(moveY) >= 3;
+            if (moved) moveX = moveY = 0;
+        }
+        if (moved) LastMouse = now; else LastIgnored = now;
     }
 
-    static IntPtr OnKey(int code, IntPtr wParam, IntPtr lParam)
+    // ---- Other controllers (PlayStation and the like) ----
+    // They send reports all the time (a PlayStation pad also sends its motion sensor), so only a pressed or
+    // released button, a d-pad change, or a stick or trigger moved by more than an eighth of its range counts.
+    // Small drift and the motion sensor never count.
+
+    public static volatile uint LastPad; // 0 = none yet
+
+    class Pad
     {
-        if (code >= 0)
+        public IntPtr Ppd;          // Windows' description of the controller's reports
+        public ushort[] Pages, Links, Usages;
+        public uint[] Ranges, Last; // per stick/trigger/d-pad: how far it can go, last counted value
+        public bool[] IsHat, Seen;
+        public ushort[] Buttons;
+        public string LastButtons = "";
+        public bool Ok;
+    }
+    static readonly Dictionary<IntPtr, Pad> padsByDevice = new Dictionary<IntPtr, Pad>();
+
+    static Pad GetPad(IntPtr dev)
+    {
+        Pad p;
+        if (padsByDevice.TryGetValue(dev, out p)) return p;
+        p = new Pad();
+        padsByDevice[dev] = p;
+        uint sz = 0;
+        Native.GetRawInputDeviceInfo(dev, 0x20000005 /* RIDI_PREPARSEDDATA */, IntPtr.Zero, ref sz);
+        if (sz == 0 || sz > 1 << 20) return p;
+        p.Ppd = Marshal.AllocHGlobal((int)sz);
+        if (Native.GetRawInputDeviceInfo(dev, 0x20000005, p.Ppd, ref sz) == unchecked((uint)-1)) return p;
+        var caps = new byte[64];
+        if (Native.HidP_GetCaps(p.Ppd, caps) != 0x110000) return p;
+        ushort n = BitConverter.ToUInt16(caps, 48); // NumberInputValueCaps
+        var pages = new List<ushort>(); var links = new List<ushort>(); var usages = new List<ushort>();
+        var ranges = new List<uint>(); var hats = new List<bool>();
+        if (n > 0)
         {
-            uint now = Native.GetTickCount();
-            int flags = Marshal.ReadInt32(lParam, 8);
-            if ((flags & 0x12) != 0) LastIgnored = now; // sent by a program
-            else LastKey = now;
+            var vc = new byte[72 * n];
+            if (Native.HidP_GetValueCaps(0, vc, ref n, p.Ppd) == 0x110000)
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    int o = i * 72;
+                    ushort page = BitConverter.ToUInt16(vc, o);
+                    ushort usage = BitConverter.ToUInt16(vc, o + 56); // NotRange.Usage (or UsageMin)
+                    bool hat = page == 1 && usage == 0x39;
+                    bool axis = (page == 1 && usage >= 0x30 && usage <= 0x35) || (page == 2 && (usage == 0xC4 || usage == 0xC5));
+                    if (!hat && !axis) continue; // motion sensor and maker-only data
+                    int bits = BitConverter.ToUInt16(vc, o + 18);
+                    long min = BitConverter.ToInt32(vc, o + 40), max = BitConverter.ToInt32(vc, o + 44);
+                    long range = max > min ? max - min : (bits > 0 && bits < 32 ? (1L << bits) - 1 : 255);
+                    pages.Add(page); links.Add(BitConverter.ToUInt16(vc, o + 6)); usages.Add(usage);
+                    ranges.Add((uint)Math.Max(1, range)); hats.Add(hat);
+                }
+            }
         }
-        return Native.CallNextHookEx(IntPtr.Zero, code, wParam, lParam);
+        p.Pages = pages.ToArray(); p.Links = links.ToArray(); p.Usages = usages.ToArray();
+        p.Ranges = ranges.ToArray(); p.IsHat = hats.ToArray();
+        p.Last = new uint[p.Usages.Length]; p.Seen = new bool[p.Usages.Length];
+        uint maxButtons = Native.HidP_MaxUsageListLength(0, 9, p.Ppd);
+        p.Buttons = new ushort[Math.Max(1u, Math.Min(maxButtons, 256u))];
+        p.Ok = true;
+        return p;
+    }
+
+    static void OnPad(IntPtr dev, int hdr, uint size)
+    {
+        Pad p = GetPad(dev);
+        if (!p.Ok) return;
+        int each = Marshal.ReadInt32(buf, hdr), count = Marshal.ReadInt32(buf, hdr + 4);
+        if (each <= 0 || count <= 0 || hdr + 8 + (long)each * count > size) return;
+        bool used = false;
+        for (int r = 0; r < count; r++)
+        {
+            IntPtr report = buf + hdr + 8 + r * each;
+            uint len = (uint)Math.Max(1u, (uint)p.Buttons.Length);
+            if (Native.HidP_GetUsages(0, 9, 0, p.Buttons, ref len, p.Ppd, report, (uint)each) == 0x110000)
+            {
+                var sb = new StringBuilder();
+                for (int i = 0; i < len; i++) sb.Append(p.Buttons[i]).Append(',');
+                string now = sb.ToString();
+                if (now != p.LastButtons) { used = true; p.LastButtons = now; }
+            }
+            for (int i = 0; i < p.Usages.Length; i++)
+            {
+                uint v;
+                if (Native.HidP_GetUsageValue(0, p.Pages[i], p.Links[i], p.Usages[i], out v, p.Ppd, report, (uint)each) != 0x110000)
+                    continue; // not in this report
+                if (!p.Seen[i]) { p.Seen[i] = true; p.Last[i] = v; continue; } // first look: just remember it
+                long diff = Math.Abs((long)v - p.Last[i]);
+                if (p.IsHat[i] ? diff != 0 : diff * 8 > p.Ranges[i]) { used = true; p.Last[i] = v; }
+            }
+        }
+        if (used) { uint t = Native.GetTickCount(); LastPad = t == 0 ? 1 : t; }
     }
 }
 
@@ -947,6 +1274,16 @@ class Settings
     // Night light: switch it on and off by itself at the times learned from you, and how warm.
     public bool NightAuto = true;
     public int NightStrength = NightFilter.WindowsStrength(70); // at first: the same as Windows' Night light
+    // Night light only on this PC: sleep, WoW closing and OLED mode stay off, even when started with Windows.
+    public bool NightOnly = false;
+    // Mute the sound after a while with no use; sound comes back when you use the PC again.
+    public bool MuteIdle = false;
+    public int MuteMinutes = 10;
+    public string MutedDevice = ""; // the speakers Idle Sleep muted (still to unmute), "" = none
+    // "When nobody uses the PC" on its own: off = never sleep etc., everything else keeps working.
+    public bool SleepOn = true;
+    // The window's size if you changed it (0 = fit everything).
+    public int WinWidth = 0, WinHeight = 0;
 
     public Settings() { OledRecommended(); }
 
@@ -1017,6 +1354,13 @@ class Settings
                 else if (key == "WowLoginMinutes" && int.TryParse(val, out n)) s.WowLoginMinutes = Math.Max(2, Math.Min(600, n));
                 else if (key == "NightAuto") s.NightAuto = val == "1";
                 else if (key == "NightStrength" && int.TryParse(val, out n)) s.NightStrength = Math.Max(5, Math.Min(100, n));
+                else if (key == "NightOnly") s.NightOnly = val == "1";
+                else if (key == "MuteIdle") s.MuteIdle = val == "1";
+                else if (key == "MuteMinutes" && int.TryParse(val, out n)) s.MuteMinutes = Math.Max(1, Math.Min(600, n));
+                else if (key == "MutedDevice") s.MutedDevice = val;
+                else if (key == "SleepOn") s.SleepOn = val == "1";
+                else if (key == "WinWidth" && int.TryParse(val, out n)) s.WinWidth = Math.Max(0, Math.Min(10000, n));
+                else if (key == "WinHeight" && int.TryParse(val, out n)) s.WinHeight = Math.Max(0, Math.Min(10000, n));
             }
             if (s.RandomMaxMinutes < s.RandomMinMinutes) s.RandomMaxMinutes = s.RandomMinMinutes;
             // The first 2.1 hid the taskbar all the time; now it only hides while nobody uses the PC, off at first.
@@ -1074,6 +1418,13 @@ class Settings
                 "WowLoginMinutes=" + WowLoginMinutes,
                 "NightAuto=" + (NightAuto ? "1" : "0"),
                 "NightStrength=" + NightStrength,
+                "NightOnly=" + (NightOnly ? "1" : "0"),
+                "MuteIdle=" + (MuteIdle ? "1" : "0"),
+                "MuteMinutes=" + MuteMinutes,
+                "MutedDevice=" + MutedDevice,
+                "SleepOn=" + (SleepOn ? "1" : "0"),
+                "WinWidth=" + WinWidth,
+                "WinHeight=" + WinHeight,
             });
         }
         catch { }
@@ -1113,7 +1464,7 @@ class WarningForm : Form
         panel.Controls.Add(lblHint);
         panel.Controls.Add(btn);
         Controls.Add(panel);
-        SetSeconds(60);
+        UpdateText();
         Retheme();
     }
 
@@ -1140,11 +1491,10 @@ class WarningForm : Form
         base.OnFormClosing(e);
     }
 
-    public void SetSeconds(int secs)
+    // No countdown, only what is about to happen.
+    public void UpdateText()
     {
-        lblTime.Text = secs >= 60
-            ? Lead + " " + Phrase + " in 1 minute"
-            : string.Format("{0} {1} in {2} second{3}", Lead, Phrase, secs, secs == 1 ? "" : "s");
+        lblTime.Text = Lead + " " + Phrase + " soon";
     }
 
     // 'raise' lifts it up, so two warnings can show at once without covering each other.
@@ -1373,7 +1723,7 @@ class OledForm : Form
 
 class MainForm : Form
 {
-    public const string Version = "2.3"; // keep in step with AssemblyVersion at the top
+    public const string Version = "2.6.4"; // keep in step with AssemblyVersion at the top
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     const string RunName = "IdleSleep";
 
@@ -1384,7 +1734,12 @@ class MainForm : Form
     BigToggle chkOn;
     CheckBox chkWarn, chkBeep, chkMouse, chkKeys, chkPad, chkStartup, chkForce;
     CheckBox chkWow, chkWowAfk, chkWowLogin;
-    NumericUpDown numWowAfk, numWowLogin;
+    NumericUpDown numWowAfk, numWowLogin, numMute;
+    CheckBox chkMute;
+    CheckBox chkSleep;          // "When nobody uses the PC" on/off, on its own
+    TableLayoutPanel whenGrid;  // the rows that tick switches off
+    ToolStripMenuItem menuSleep;
+    TableLayoutPanel root;      // everything in the window (it scrolls when the window is small)
     FlowLayoutPanel wowRows;
     ToolStripMenuItem menuWow;
     RadioButton[] radAction;
@@ -1399,6 +1754,14 @@ class MainForm : Form
     uint randomLimitMs, lastIdleMs; // the hidden random wait, and last tick's idle time
     Label lblStatus;
     ToolStripMenuItem menuToggle, menuNow;
+    // Night light only: the window shows just the night light and Extras.
+    CheckBox chkNightOnly;
+    Label lblSubtitle;
+    TableLayoutPanel colLeft, colRight;
+    Card cardDo, cardUse, cardOled, cardWow, cardNight, cardMore, cardSound;
+    TableLayoutPanel cols; // the two columns (one under the other when the window is narrow)
+    bool oneColumn;
+    ToolStripMenuItem menuMute;
 
     static readonly string[] ActionNames = { "Sleep", "Hibernate", "Shut down", "Restart", "Lock" };
     // Fits "This PC will ___ in 1 minute".
@@ -1432,12 +1795,21 @@ class MainForm : Form
     // Screens blacked out because the mouse has not been there, and when the mouse was last on each screen.
     readonly Dictionary<string, SaverForm> covers = new Dictionary<string, SaverForm>();
     readonly Dictionary<string, uint> screenSeen = new Dictionary<string, uint>();
+    // Where the pointer was and when it last moved (by anything), so a hidden pointer always comes back.
+    int pointerX = int.MinValue, pointerY;
+    uint pointerMoveTick;
+    // Remote control (someone using this PC from another computer), checked every 5 seconds.
+    uint remoteCheckTick;
+    bool remoteChecked;
+    string remoteName = "";
+    static readonly int mySession = Process.GetCurrentProcess().SessionId;
 
     public MainForm(bool startHidden)
     {
         this.startHidden = startHidden;
-        // Opened by hand: always start turned off. Started by Windows (/tray): start turned on.
-        settings.Enabled = startHidden;
+        // Opened by hand: always start turned off. Started by Windows (/tray): start turned on,
+        // unless this PC is set to night light only.
+        settings.Enabled = startHidden && !settings.NightOnly;
         Theme.Dark = settings.Dark == -1 ? Theme.WindowsIsDark() : settings.Dark == 1;
         using (var g = Graphics.FromHwnd(IntPtr.Zero)) dpiScale = g.DpiX / 96f;
         iconOn = MakeMoonIcon(true);
@@ -1447,12 +1819,12 @@ class MainForm : Form
         // The program's own icon (moon on a night sky) for the window and taskbar.
         try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { Icon = iconOn; }
         Font = new Font("Segoe UI", 10f);
-        FormBorderStyle = FormBorderStyle.FixedSingle;
+        // Drag the corner or an edge to make it bigger or smaller; a scroll bar shows when it is too small.
+        FormBorderStyle = FormBorderStyle.Sizable;
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
         AutoScaleMode = AutoScaleMode.None;
-        AutoSize = true;
-        AutoSizeMode = AutoSizeMode.GrowAndShrink;
+        AutoScroll = true;
 
         BuildUi();
         BuildTray();
@@ -1479,13 +1851,26 @@ class MainForm : Form
         menuWow.Checked = settings.WowClose;
         chkNightAuto.Checked = settings.NightAuto;
         menuNightAuto.Checked = settings.NightAuto;
+        chkMute.Checked = settings.MuteIdle;
+        numMute.Value = settings.MuteMinutes;
+        menuMute.Checked = settings.MuteIdle;
         trkNight.Value = settings.NightStrength;
         NightFilter.Strength = settings.NightStrength;
+        chkNightOnly.Checked = settings.NightOnly;
+        chkSleep.Checked = settings.SleepOn;
+        menuSleep.Checked = settings.SleepOn;
         MoveOldStartup();
         chkStartup.Checked = GetStartup();
         loading = false;
         UpdateActionText();
+        UpdateNightOnly();
         Retheme();
+        FitWindow(true);
+        root.SizeChanged += delegate
+        {
+            FitWindow(false);
+            if (IsHandleCreated) BeginInvoke((Action)FixScrollBars);
+        };
 
         ResetIdle();
         InputWatcher.Start();
@@ -1512,7 +1897,7 @@ class MainForm : Form
 
     void BuildUi()
     {
-        var root = new TableLayoutPanel
+        root = new TableLayoutPanel
         {
             ColumnCount = 1, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
             Padding = new Padding(S(16), S(12), S(16), S(12)),
@@ -1525,11 +1910,8 @@ class MainForm : Form
         header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         var titles = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoSize = true, Margin = new Padding(0) };
         titles.Controls.Add(new Label { Text = "Idle Sleep", AutoSize = true, Font = new Font("Segoe UI", 17f, FontStyle.Bold), Margin = new Padding(0) });
-        titles.Controls.Add(new Label
-        {
-            AutoSize = true, Tag = "sub", Margin = new Padding(S(2), 0, 0, 0),
-            Text = "Puts the PC to sleep when nobody uses it.\nGames and programs can stay open.",
-        });
+        lblSubtitle = new Label { AutoSize = true, Tag = "sub", Margin = new Padding(S(2), 0, 0, 0) };
+        titles.Controls.Add(lblSubtitle);
         header.Controls.Add(titles, 0, 0);
         btnTheme = MakeButton("", delegate { ToggleTheme(); });
         btnTheme.Anchor = AnchorStyles.Top | AnchorStyles.Right;
@@ -1546,12 +1928,12 @@ class MainForm : Form
 
         // Two columns, so the window fits on a 1080p screen: the sleep settings on the left,
         // World of Warcraft and the night light on the right.
-        var cols = new TableLayoutPanel { ColumnCount = 2, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Dock = DockStyle.Fill, Margin = new Padding(0) };
+        cols = new TableLayoutPanel { ColumnCount = 2, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = new Padding(0) };
         cols.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         cols.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        var left = Column();
+        var left = colLeft = Column();
         left.Margin = new Padding(0, 0, S(12), 0);
-        var right = Column();
+        var right = colRight = Column();
         cols.Controls.Add(left, 0, 0);
         cols.Controls.Add(right, 1, 0);
         root.Controls.Add(cols);
@@ -1560,9 +1942,13 @@ class MainForm : Form
         //   Do this   (o) Sleep  ( ) Hibernate  ( ) Shut down  ( ) Restart  ( ) Lock
         //   After     (o) A set time      [ 12 ]              [minutes]
         //             ( ) A random time   [1.5 ]  to  [3.0 ]  [hours  ]
-        var cardDo = new Card();
+        cardDo = new Card();
         cardDo.Controls.Add(Heading("WHEN NOBODY USES THE PC"));
-        var when = new TableLayoutPanel { ColumnCount = 6, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = new Padding(0) };
+        // Switches off just this part: the night light, muting, WoW closing and OLED mode keep working.
+        chkSleep = new CheckBox { Text = "On (untick to never do this; everything else keeps working)", AutoSize = true, Margin = new Padding(0, S(2), 0, S(4)) };
+        chkSleep.CheckedChanged += delegate { SleepOnChanged(); };
+        cardDo.Controls.Add(chkSleep);
+        var when = whenGrid = new TableLayoutPanel { ColumnCount = 6, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = new Padding(0) };
         for (int i = 0; i < 6; i++) when.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         var lead = new Padding(0, S(4), S(12), S(4));
 
@@ -1633,7 +2019,7 @@ class MainForm : Form
         left.Controls.Add(cardDo);
 
         // What counts as use, all on one line.
-        var cardUse = new Card();
+        cardUse = new Card();
         cardUse.Controls.Add(Heading("WHAT COUNTS AS USING THE PC"));
         var useRow = Row();
         var m = new Padding(0, S(2), S(14), S(2));
@@ -1649,7 +2035,7 @@ class MainForm : Form
         left.Controls.Add(cardUse);
 
         // OLED mode: the button opens its own window with all the options.
-        var cardOled = new Card();
+        cardOled = new Card();
         cardOled.Controls.Add(Heading("OLED SCREEN CARE"));
         var oledRow = Row();
         btnOled = MakeButton("OLED mode", delegate { OpenOled(); });
@@ -1661,8 +2047,29 @@ class MainForm : Form
         cardOled.Controls.Add(oledRow);
         left.Controls.Add(cardOled);
 
+        // Sound: its own box at the top, so it is easy to find. Muting works whether the big button is on or off.
+        cardSound = new Card();
+        cardSound.Controls.Add(Heading("SOUND"));
+        var muteRow = Row();
+        muteRow.Margin = new Padding(0, S(2), 0, S(2));
+        chkMute = new CheckBox { Text = "Mute the sound after", AutoSize = true, Anchor = AnchorStyles.Left };
+        chkMute.CheckedChanged += delegate { Apply(); };
+        muteRow.Controls.Add(chkMute);
+        numMute = new NumericUpDown { Minimum = 1, Maximum = 600, Width = S(62), Anchor = AnchorStyles.Left };
+        numMute.ValueChanged += delegate { Apply(); };
+        muteRow.Controls.Add(numMute);
+        muteRow.Controls.Add(new Label { Text = "minutes of no use", AutoSize = true, Anchor = AnchorStyles.Left });
+        cardSound.Controls.Add(muteRow);
+        cardSound.Controls.Add(new Label
+        {
+            AutoSize = true, Tag = "sub", Margin = new Padding(0, S(4), 0, 0),
+            Text = "The sound comes back as soon as you use the PC.\nUntick it to never mute (for watching TV or films).",
+        });
+        left.Controls.Add(cardSound);
+        left.Controls.SetChildIndex(cardSound, left.Controls.IndexOf(cardDo) + 1); // just under the sleep box
+
         // Closing World of Warcraft: one on/off switch, with the two rules under it.
-        var cardWow = new Card();
+        cardWow = new Card();
         cardWow.Controls.Add(Heading("WORLD OF WARCRAFT"));
         chkWow = new CheckBox { Text = "Close WoW when nobody is using it", AutoSize = true, Margin = new Padding(0, S(2), 0, S(2)) };
         chkWow.CheckedChanged += delegate { UpdateWowRows(); Apply(); };
@@ -1698,7 +2105,7 @@ class MainForm : Form
         right.Controls.Add(cardWow);
 
         // Night light: Idle Sleep's own warmer colours, by hand or by itself at the times learned from you.
-        var cardNight = new Card();
+        cardNight = new Card();
         cardNight.Controls.Add(Heading("NIGHT LIGHT (WARMER COLOURS)"));
         var nightRow = Row();
         btnNight = MakeButton("Turn night light on", delegate { NightSwitch(!night.On, true, "you, with the button"); });
@@ -1709,6 +2116,27 @@ class MainForm : Form
         chkNightAuto.CheckedChanged += delegate { Apply(); };
         nightRow.Controls.Add(chkNightAuto);
         cardNight.Controls.Add(nightRow);
+        // Tell it straight out, so it learns from that.
+        var nightTellRow = Row();
+        nightTellRow.Margin = new Padding(0, S(6), 0, 0);
+        btnNightStarts = MakeButton("My night starts now", delegate { NightStartsNow("with the button"); });
+        btnNightStarts.Margin = new Padding(0, 0, S(8), 0);
+        nightTellRow.Controls.Add(btnNightStarts);
+        btnDayStarts = MakeButton("My day starts now", delegate { DayStartsNow("with the button"); });
+        nightTellRow.Controls.Add(btnDayStarts);
+        cardNight.Controls.Add(nightTellRow);
+        // After it switches by itself: was that a good time?
+        nightAskRow = Row();
+        nightAskRow.Margin = new Padding(0, S(6), 0, 0);
+        nightAskRow.Visible = false;
+        lblNightAsk = new Label { AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, S(8), 0) };
+        nightAskRow.Controls.Add(lblNightAsk);
+        btnNightGood = MakeButton("Good time", delegate { NightGood("with the button"); });
+        btnNightGood.Margin = new Padding(0, 0, S(8), 0);
+        nightAskRow.Controls.Add(btnNightGood);
+        btnNightBad = MakeButton("Bad time", delegate { NightBad("with the button"); });
+        nightAskRow.Controls.Add(btnNightBad);
+        cardNight.Controls.Add(nightAskRow);
         var strengthRow = Row();
         strengthRow.Margin = new Padding(0, S(6), 0, 0);
         strengthRow.Controls.Add(new Label { Text = "Strength", AutoSize = true, Anchor = AnchorStyles.Left });
@@ -1737,12 +2165,16 @@ class MainForm : Form
         cardNight.Controls.Add(new Label
         {
             AutoSize = true, Tag = "sub", Margin = new Padding(0, S(6), 0, 0),
-            Text = "Your day starts when you come back after 5+ hours away. It uses the average\nof your last 7 times. Leave Windows' own Night light off, or the two add up.",
+            Text = "It learns from what you do with it each day, never from the clock, so changing\n" +
+                   "the time or time zone doesn't matter. Your day starts when you come back\n" +
+                   "after a long break, like a night's sleep, or when you say so.\n" +
+                   "Windows' own Night light needs your location to follow sunset. This one needs\n" +
+                   "no location, no internet and no tracking. Leave Windows' one off, or the two add up.",
         });
         right.Controls.Add(cardNight);
 
         // Extras.
-        var cardMore = new Card();
+        cardMore = new Card();
         cardMore.Controls.Add(Heading("EXTRAS"));
         chkWarn = new CheckBox { Text = "Show a little warning 1 minute before (with Cancel)", AutoSize = true, Margin = new Padding(0, S(2), 0, S(2)) };
         chkWarn.CheckedChanged += delegate { Apply(); };
@@ -1753,6 +2185,9 @@ class MainForm : Form
         chkStartup = new CheckBox { Text = "Start automatically when Windows starts", AutoSize = true, Margin = new Padding(0, S(2), 0, S(2)) };
         chkStartup.CheckedChanged += delegate { if (!loading) SetStartup(chkStartup.Checked); };
         cardMore.Controls.Add(chkStartup);
+        chkNightOnly = new CheckBox { Text = "Night light only on this PC (sleep, WoW closing and OLED mode stay off)", AutoSize = true, Margin = new Padding(0, S(2), 0, S(2)) };
+        chkNightOnly.CheckedChanged += delegate { NightOnlyChanged(); };
+        cardMore.Controls.Add(chkNightOnly);
         left.Controls.Add(cardMore);
 
         var buttons = Row();
@@ -1831,12 +2266,13 @@ class MainForm : Form
         bool random = radRandom.Checked;
         numMin.Enabled = cmbFixedUnit.Enabled = !random;
         numRandMin.Enabled = numRandMax.Enabled = cmbRandUnit.Enabled = random;
-        lblRandTo.ForeColor = random ? Theme.Text : Theme.Sub;
+        lblRandTo.ForeColor = random && chkSleep.Checked ? Theme.Text : Theme.Sub;
         string when = random
             ? string.Format("a random {0} to {1}", Amount(settings.RandomMinMinutes, settings.RandomInHours, false),
                                                    Amount(settings.RandomMaxMinutes, settings.RandomInHours, true))
             : Amount(settings.Minutes, settings.FixedInHours, true);
-        lblWhen.Text = "The PC will " + ActionPhrases[GetAction()] + " after " + when + " of no use.";
+        lblWhen.Text = chkSleep.Checked ? "The PC will " + ActionPhrases[GetAction()] + " after " + when + " of no use."
+                                        : "Off: the PC won't " + ActionPhrases[GetAction()] + " by itself.";
     }
 
     // "12 minutes", "1 hour", "1.5 hours"; unit = false leaves the unit off ("1.5" in "1.5 to 3 hours").
@@ -1846,6 +2282,176 @@ class MainForm : Form
         string num = n.ToString("0.#");
         if (!unit) return num;
         return num + " " + (hours ? (n == 1 ? "hour" : "hours") : (n == 1 ? "minute" : "minutes"));
+    }
+
+    // The window can't get narrower than everything in it (so nothing is cut off sideways), but it can get
+    // as short as you like, with a scroll bar. Until you change its size it fits everything, as before.
+    bool fitting, userSized;
+    Size wanted; // the size you chose (the window can be a little wider for a moment while it starts)
+
+    void FitWindow(bool first)
+    {
+        if (root == null || fitting) return;
+        fitting = true;
+        try
+        {
+            Size content = root.Size;
+            int bar = SystemInformation.VerticalScrollBarWidth;
+            Rectangle area = Screen.FromControl(this).WorkingArea;
+            Size frame = SizeFromClientSize(Size.Empty);
+            // As narrow as one column of boxes (they go one under the other when it is narrow).
+            int minW = Math.Min(area.Width, OneColumnWidth() + bar + frame.Width);
+            MinimumSize = new Size(minW, Math.Min(content.Height, S(160)) + frame.Height);
+            if (first) userSized = settings.WinWidth > 0 && settings.WinHeight > 0;
+            if (first && userSized) wanted = new Size(Math.Min(area.Width, settings.WinWidth), Math.Min(area.Height, settings.WinHeight));
+            if (userSized)
+            {
+                Size = new Size(Math.Max(minW, wanted.Width), wanted.Height);
+                PickColumns();
+            }
+            else
+            {
+                // Two columns side by side if they fit on the screen, else one.
+                SetOneColumn(TwoColumnWidth() + bar + frame.Width > area.Width);
+                content = root.Size;
+                Size = new Size(Math.Min(area.Width, content.Width + bar + frame.Width), Math.Min(area.Height, content.Height + frame.Height));
+            }
+            if (first) CenterToScreen();
+        }
+        finally { fitting = false; }
+    }
+
+    // Widths of the boxes with the columns side by side, or one under the other.
+    // (Not c.Visible: that is false for everything until the window is shown.)
+    int ColWidth(Control c) { return c == colLeft && settings.NightOnly ? 0 : c.Width + c.Margin.Horizontal; }
+    int OneColumnWidth() { return root.Padding.Horizontal + Math.Max(ColWidth(colLeft), ColWidth(colRight)); }
+    int TwoColumnWidth() { return root.Padding.Horizontal + ColWidth(colLeft) + ColWidth(colRight); }
+
+    void SetOneColumn(bool one)
+    {
+        if (one == oneColumn) return;
+        oneColumn = one;
+        cols.SuspendLayout();
+        cols.SetCellPosition(colRight, one ? new TableLayoutPanelCellPosition(0, 1) : new TableLayoutPanelCellPosition(1, 0));
+        cols.ResumeLayout(true);
+        // Not while Windows is still in the middle of resizing: the scroll bars would use the old size.
+        if (IsHandleCreated) BeginInvoke((Action)FixScrollBars);
+    }
+
+    // Twice: the first moves the boxes, the second works out the scroll bars from their new size.
+    void FixScrollBars()
+    {
+        PerformLayout();
+        PerformLayout();
+    }
+
+    protected override void OnShown(EventArgs e)
+    {
+        base.OnShown(e);
+        FixScrollBars();
+    }
+
+    // Side by side when the window is wide enough for both, else one under the other.
+    void PickColumns()
+    {
+        if (root == null || cols == null) return;
+        // The whole window, not ClientSize: that gets narrower when the scroll bar shows.
+        SetOneColumn(Width - SizeFromClientSize(Size.Empty).Width < TwoColumnWidth() + SystemInformation.VerticalScrollBarWidth);
+    }
+
+    // Any size change Idle Sleep didn't make itself is yours: from then on it keeps your size.
+    protected override void OnSizeChanged(EventArgs e)
+    {
+        base.OnSizeChanged(e);
+        if (fitting || root == null || !Visible || WindowState != FormWindowState.Normal) return;
+        userSized = true;
+        wanted = Size;
+        fitting = true;
+        try { PickColumns(); } finally { fitting = false; }
+    }
+
+    // Remember the size you leave it at (moving the window doesn't count).
+    protected override void OnResizeEnd(EventArgs e)
+    {
+        base.OnResizeEnd(e);
+        SaveWindowSize();
+    }
+
+    void SaveWindowSize()
+    {
+        if (!userSized || WindowState != FormWindowState.Normal) return;
+        if (wanted.Width == settings.WinWidth && wanted.Height == settings.WinHeight) return;
+        settings.WinWidth = wanted.Width;
+        settings.WinHeight = wanted.Height;
+        settings.Save();
+    }
+
+    void SleepOnChanged()
+    {
+        UpdateSleepOn();
+        if (loading) return;
+        settings.SleepOn = chkSleep.Checked;
+        Log(settings.SleepOn ? "Sleep when not used: on" : "Sleep when not used: off (the rest keeps working)");
+        settings.Save();
+        ResetIdle();
+        OnTick();
+    }
+
+    // Unticked: the sleep rows go grey and the line under them says it won't happen.
+    void UpdateSleepOn()
+    {
+        bool on = chkSleep.Checked;
+        menuSleep.Checked = on;
+        whenGrid.Enabled = on;
+        foreach (Control c in whenGrid.Controls) if (c is Label) c.ForeColor = on && c.Tag == null ? Theme.Text : Theme.Sub;
+        lblWhen.ForeColor = on ? Theme.Text : Theme.Sub;
+        UpdateWhen();
+    }
+
+    // OLED mode only counts when this PC is not set to night light only.
+    bool OledOn { get { return settings.Oled && !settings.NightOnly; } }
+
+    void NightOnlyChanged()
+    {
+        if (loading) return;
+        settings.NightOnly = chkNightOnly.Checked;
+        Log(settings.NightOnly ? "Night light only: sleep, WoW closing and OLED mode are off" : "Night light only switched off");
+        if (settings.NightOnly && chkOn.Checked) chkOn.Checked = false; // turns sleep off (and saves)
+        settings.Save();
+        UpdateNightOnly();
+        OnTick();
+    }
+
+    // Night light only: the window shrinks to the night light and Extras, and the tray menu loses the sleep items.
+    void UpdateNightOnly()
+    {
+        bool only = settings.NightOnly;
+        SuspendLayout();
+        chkOn.Visible = lblStatus.Visible = !only;
+        cardDo.Visible = cardUse.Visible = cardOled.Visible = cardWow.Visible = !only;
+        chkWarn.Visible = chkBeep.Visible = btnNow.Visible = !only;
+        if (only && cardMore.Parent != colRight)
+        {
+            colRight.Controls.Add(cardMore);
+            colRight.Controls.SetChildIndex(cardMore, colRight.Controls.IndexOf(cardNight) + 1);
+        }
+        else if (!only && cardMore.Parent != colLeft) colLeft.Controls.Add(cardMore);
+        // The Sound box stays in sight: above the night light, or back under the sleep box.
+        if (only && cardSound.Parent != colRight)
+        {
+            colRight.Controls.Add(cardSound);
+            colRight.Controls.SetChildIndex(cardSound, colRight.Controls.IndexOf(cardNight));
+        }
+        else if (!only && cardSound.Parent != colLeft)
+        {
+            colLeft.Controls.Add(cardSound);
+            colLeft.Controls.SetChildIndex(cardSound, colLeft.Controls.IndexOf(cardDo) + 1);
+        }
+        colLeft.Visible = !only;
+        lblSubtitle.Text = only ? "Night light only on this PC.\nSleep, WoW closing and OLED mode are off."
+                                : "Puts the PC to sleep when nobody uses it.\nGames and programs can stay open.";
+        menuToggle.Visible = menuNow.Visible = menuWow.Visible = menuSleep.Visible = !only;
+        ResumeLayout(true);
     }
 
     void OpenOled()
@@ -1931,7 +2537,7 @@ class MainForm : Form
     {
         SuspendLayout();
         Theme.Apply(this, Theme.Back);
-        UpdateWhen();
+        UpdateSleepOn();
         UpdateWowRows();
         ResumeLayout();
         btnTheme.Text = Theme.Dark ? "Light mode" : "Dark mode";
@@ -1970,12 +2576,22 @@ class MainForm : Form
         menu.Items.Add(menuToggle);
         menuNow = new ToolStripMenuItem("Sleep now", null, delegate { NowClicked("Now (tray menu)"); });
         menu.Items.Add(menuNow);
+        menuSleep = new ToolStripMenuItem("Sleep when not used", null, delegate { chkSleep.Checked = !chkSleep.Checked; });
+        menu.Items.Add(menuSleep);
         menuWow = new ToolStripMenuItem("Close WoW when not used", null, delegate { chkWow.Checked = !chkWow.Checked; });
         menu.Items.Add(menuWow);
+        menuMute = new ToolStripMenuItem("Mute the sound when not used", null, delegate { chkMute.Checked = !chkMute.Checked; });
+        menu.Items.Add(menuMute);
         menu.Items.Add(new ToolStripSeparator());
         menuNight = new ToolStripMenuItem("Turn night light on", null, delegate { NightSwitch(!night.On, true, "you, from the tray menu"); });
         menu.Items.Add(menuNight);
-        menuNightAuto = new ToolStripMenuItem("Night light by itself", null, delegate { chkNightAuto.Checked = !chkNightAuto.Checked; });
+        menu.Items.Add("My night starts now", null, delegate { NightStartsNow("from the tray menu"); });
+        menu.Items.Add("My day starts now", null, delegate { DayStartsNow("from the tray menu"); });
+        menuNightGood = new ToolStripMenuItem("Good time to come on", null, delegate { NightGood("from the tray menu"); }) { Visible = false };
+        menu.Items.Add(menuNightGood);
+        menuNightBad = new ToolStripMenuItem("Bad time to come on", null, delegate { NightBad("from the tray menu"); }) { Visible = false };
+        menu.Items.Add(menuNightBad);
+        menuNightAuto =new ToolStripMenuItem("Night light by itself", null, delegate { chkNightAuto.Checked = !chkNightAuto.Checked; });
         menu.Items.Add(menuNightAuto);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Exit", null, delegate { ExitApp(); });
@@ -2023,6 +2639,10 @@ class MainForm : Form
         menuWow.Checked = settings.WowClose;
         settings.NightAuto = chkNightAuto.Checked;
         menuNightAuto.Checked = settings.NightAuto;
+        settings.MuteIdle = chkMute.Checked;
+        settings.MuteMinutes = (int)numMute.Value;
+        menuMute.Checked = settings.MuteIdle;
+        if (!settings.MuteIdle) UnmuteIfWeMuted("you switched muting off");
         settings.Save();
         UpdateWhen();
         OnTick();
@@ -2091,6 +2711,7 @@ class MainForm : Form
             screenSeen.Clear();
         }
 
+        CheckRemote(now);
         uint idleMs = now - armedTick;
         string cause = "";
         uint mouseMs = Since(now, InputWatcher.LastMouse), keyMs = Since(now, InputWatcher.LastKey);
@@ -2133,20 +2754,33 @@ class MainForm : Form
         if (cause != "") lastCause = cause;
         ScreenCare(now, screenIdle);
         NightTick(realMs); // works whether the big button is on or off
+        MuteTick(now, realMs);
 
-        if (!settings.Enabled)
+        if (!settings.Enabled || settings.NightOnly)
         {
             HideWarning();
             HideWowWarning();
             wowLoginSince.Clear();
             lblStatus.Text = "Turned off. Nothing will happen to the PC.\n ";
             lblStatus.ForeColor = Theme.Sub;
-            SetTray(false, "Idle Sleep: off");
+            // Night light only: the moon is lit while the night light is on.
+            if (settings.NightOnly) SetTray(night.On, "Idle Sleep: night light only");
+            else SetTray(false, "Idle Sleep: off");
             return;
         }
 
         lblStatus.ForeColor = Theme.Text;
         CheckWow(now, idleMs);
+
+        // Sleep part switched off on its own: WoW closing (above), OLED, night light and muting still work.
+        if (!settings.SleepOn)
+        {
+            HideWarning();
+            lastIdleMs = 0;
+            lblStatus.Text = "On, but the PC won't " + ActionPhrases[settings.Action] + " by itself.\nThe other parts still work.";
+            SetTray(true, "Idle Sleep: on (" + ActionNames[settings.Action].ToLower() + " off)");
+            return;
+        }
 
         // With Random time, every new stretch of no use gets its own fresh hidden wait.
         if (idleMs < lastIdleMs) PickRandom();
@@ -2165,18 +2799,14 @@ class MainForm : Form
         if (warnMs > 0 && leftMs <= warnMs) ShowWarning(leftMs);
         else HideWarning();
 
-        if (settings.RandomTime)
-        {
-            // Don't reveal how long is left.
-            lblStatus.Text = string.Format("Not used for {0}.  Random time: it will happen later.", Fmt(idleMs)) + CauseText(idleMs);
-            SetTray(true, "Idle Sleep: on (random time)");
-            return;
-        }
+        // No times or countdowns: only what it is doing.
         if (!settings.CountMouse && !settings.CountKeyboard && !settings.CountController)
-            lblStatus.Text = string.Format("Nothing is ticked, so it will {0} in {1} no matter what.", ActionPhrases[settings.Action], Fmt(leftMs)) + "\n ";
+            lblStatus.Text = string.Format("Nothing is ticked, so it will {0} after the set time no matter what.", ActionPhrases[settings.Action]) + "\n ";
+        else if (settings.RandomTime)
+            lblStatus.Text = "On. Waiting for nobody to use the PC (random time, not shown)." + CauseText(idleMs);
         else
-            lblStatus.Text = string.Format("Not used for {0}.  Will {1} in {2}.", Fmt(idleMs), ActionPhrases[settings.Action], Fmt(leftMs)) + CauseText(idleMs);
-        SetTray(true, "Idle Sleep: " + ActionNames[settings.Action].ToLower() + " in " + FmtShort(leftMs));
+            lblStatus.Text = "On. Waiting for nobody to use the PC." + CauseText(idleMs);
+        SetTray(true, settings.RandomTime ? "Idle Sleep: on (random time)" : "Idle Sleep: on");
     }
 
     // OLED mode: a black screen saver and/or switching the screen off after a while with no use.
@@ -2184,7 +2814,7 @@ class MainForm : Form
     // switched off again, at most once a minute.
     void ScreenCare(uint now, uint idle)
     {
-        bool oled = settings.Oled;
+        bool oled = OledOn;
         if (locked)
         {
             // Typing a PIN on the lock screen cannot be seen from here, so only the one switch-off after locking.
@@ -2223,19 +2853,18 @@ class MainForm : Form
     {
         if (idle >= 300000u) { useStartTick = 0; return; }
         if (useStartTick == 0) { useStartTick = now == 0 ? 1 : now; return; }
-        if (!settings.Oled || !settings.BreakReminder || now - useStartTick < (uint)settings.BreakHours * 3600000u) return;
+        if (!OledOn || !settings.BreakReminder || now - useStartTick < (uint)settings.BreakHours * 3600000u) return;
         useStartTick = now == 0 ? 1 : now;
         Log("Break reminder");
         tray.ShowBalloonTip(10000, "Time for a short break?",
-            string.Format("You have used the PC for {0} hour{1}. A break rests your eyes, and your OLED screen too.",
-                settings.BreakHours, settings.BreakHours == 1 ? "" : "s"), ToolTipIcon.Info);
+            "You have been on the PC for a while. A break rests your eyes, and your OLED screen too.", ToolTipIcon.Info);
     }
 
     // With 2 or more screens: black out a screen the mouse has not been on for the chosen time.
     void CoverUnused(uint now)
     {
         var screens = Screen.AllScreens;
-        if (!settings.Oled || !settings.CoverUnused || savers != null || screens.Length < 2) { HideCovers(); return; }
+        if (!OledOn || !settings.CoverUnused || savers != null || screens.Length < 2) { HideCovers(); return; }
         string here = Screen.FromPoint(Cursor.Position).DeviceName;
         foreach (var scr in screens)
         {
@@ -2282,8 +2911,19 @@ class MainForm : Form
             else if (InputWatcher.LastMouse != saverMouse || InputWatcher.LastKey != saverKey) { HideSaver(); OnTick(); }
         }
         // The pointer hides when the mouse has been still for a while, and comes back on the first move or click.
-        if (settings.Oled && settings.HidePointer && !locked && savers == null
-                && Since(now, InputWatcher.LastMouse) >= (uint)settings.HidePointerSeconds * 1000u)
+        // It also comes back whenever the pointer moves at all, whatever moved it (a remote-control program
+        // too), so it can never get stuck hidden.
+        Point pos;
+        try { pos = Cursor.Position; } catch { pos = new Point(pointerX, pointerY); }
+        if (Math.Abs(pos.X - pointerX) >= 3 || Math.Abs(pos.Y - pointerY) >= 3)
+        {
+            pointerX = pos.X;
+            pointerY = pos.Y;
+            pointerMoveTick = now;
+        }
+        uint still = (uint)settings.HidePointerSeconds * 1000u;
+        if (OledOn && settings.HidePointer && !locked && savers == null
+                && Since(now, InputWatcher.LastMouse) >= still && Since(now, pointerMoveTick) >= still)
             PointerHider.Hide();
         else PointerHider.Show();
         // The mouse moved onto a blacked-out screen: show it again.
@@ -2375,6 +3015,44 @@ class MainForm : Form
         return frontHidden;
     }
 
+    // While someone controls this PC from another computer, the mouse they move counts as using it.
+    void CheckRemote(uint now)
+    {
+        if (remoteChecked && now - remoteCheckTick < 5000u) return;
+        remoteChecked = true;
+        remoteCheckTick = now;
+        string name = RemoteControl();
+        InputWatcher.CountSentMouse = name != "";
+        if (name == remoteName) return;
+        Log(name != "" ? "Remote control in use (" + name + "): its mouse counts as using the PC"
+                       : "Remote control ended (" + remoteName + ")");
+        remoteName = name;
+    }
+
+    // Which remote-control program has someone connected right now ("" = none).
+    // Chrome Remote Desktop runs remoting_desktop only during a connection; RustDesk opens a second
+    // RustDesk in your session (its connection window) while someone is connected.
+    static string RemoteControl()
+    {
+        try { if (SystemInformation.TerminalServerSession) return "Remote Desktop"; } catch { }
+        bool chrome = false;
+        int rust = 0;
+        foreach (var p in Process.GetProcesses())
+        {
+            try
+            {
+                string n = p.ProcessName;
+                if (n.Equals("remoting_desktop", StringComparison.OrdinalIgnoreCase)) chrome = true;
+                else if (n.Equals("RustDesk", StringComparison.OrdinalIgnoreCase) && p.SessionId == mySession) rust++;
+            }
+            catch { }
+            finally { p.Dispose(); }
+        }
+        if (chrome) return "Chrome Remote Desktop";
+        if (rust >= 2) return "RustDesk";
+        return "";
+    }
+
     static void Use(ref uint idleMs, ref string cause, uint sinceMs, string what)
     {
         if (sinceMs < idleMs) { idleMs = sinceMs; cause = what; }
@@ -2386,8 +3064,17 @@ class MainForm : Form
         return lastCause == "" || idleMs > 300000u ? "\n " : "\nLast use: " + lastCause + ".";
     }
 
+    uint hidPadSeen; // last InputWatcher.LastPad already taken in
+
     void PollControllers(uint now)
     {
+        // PlayStation and other non-Xbox controllers, seen by the input watcher.
+        uint hid = InputWatcher.LastPad;
+        if (hid != 0 && hid != hidPadSeen)
+        {
+            hidPadSeen = hid;
+            if (Since(now, hid) < 5000u) lastPadTick = lastPadRealTick = hid;
+        }
         if (!padApiOk) return;
         try
         {
@@ -2439,7 +3126,7 @@ class MainForm : Form
             warning.StayAwake += delegate { ResetIdle(); HideWarning(); OnTick(); };
         }
         warning.Phrase = ActionPhrases[settings.Action];
-        warning.SetSeconds((int)Math.Ceiling(leftMs / 1000.0));
+        warning.UpdateText();
         if (!warning.Visible) warning.Show();
         warning.PlaceBottomRight();
     }
@@ -2589,7 +3276,7 @@ class MainForm : Form
         }
         wowWarning.Hint = byLogin ? "WoW is at the login screen. Click Cancel to keep it open."
                                   : "Move the mouse to stop it, or click the button.";
-        wowWarning.SetSeconds((int)Math.Ceiling(leftMs / 1000.0));
+        wowWarning.UpdateText();
         if (!wowWarning.Visible) wowWarning.Show();
         wowWarning.PlaceBottomRight(warning != null && warning.Visible ? warning.Height + 10 : 0);
     }
@@ -2597,6 +3284,47 @@ class MainForm : Form
     void HideWowWarning()
     {
         if (wowWarning != null && wowWarning.Visible) wowWarning.Hide();
+    }
+
+    // ---- Mute when nobody uses the PC ----
+
+    uint muteCheckTick;
+    bool muteTried; // already muted (or tried) in this stretch of no use
+
+    // Every second. realMs = how long ago the PC was really used (mouse, keyboard or controller).
+    void MuteTick(uint now, uint realMs)
+    {
+        // Nothing used since Idle Sleep started counts as idle since then, not forever.
+        uint idle = Math.Min(realMs, Since(now, InputWatcher.StartTick));
+        if (idle < 3000u) muteTried = false;
+        if (settings.MutedDevice != "")
+        {
+            if (idle < 3000u) UnmuteIfWeMuted("the PC is being used again");
+            else if (muteCheckTick == 0 || now - muteCheckTick >= 10000u)
+            {
+                // You put the sound back on yourself (say from a phone app): then it is yours again.
+                muteCheckTick = now == 0 ? 1 : now;
+                if (!Sound.IsMuted(settings.MutedDevice)) { settings.MutedDevice = ""; settings.Save(); }
+            }
+            return;
+        }
+        // Only once per stretch of no use: if you unmute it while away, or it was muted already, leave it.
+        if (!settings.MuteIdle || muteTried || idle < (uint)settings.MuteMinutes * 60000u) return;
+        muteTried = true;
+        string id = Sound.MuteDefault();
+        if (id == null) return;
+        settings.MutedDevice = id;
+        settings.Save();
+        Log("Sound muted (no use for " + settings.MuteMinutes + " min)");
+    }
+
+    void UnmuteIfWeMuted(string why)
+    {
+        if (settings.MutedDevice == "") return;
+        bool done = Sound.Unmute(settings.MutedDevice);
+        settings.MutedDevice = "";
+        settings.Save();
+        if (done) Log("Sound back on, at the same volume (" + why + ")");
     }
 
     // ---- Night light (Idle Sleep's own warmer colours) ----
@@ -2611,48 +3339,211 @@ class MainForm : Form
     FlowLayoutPanel nightLimitRow;
     Button btnNightLimit;
     bool gammaRaised = GammaRange.Raised;
-    ToolStripMenuItem menuNight, menuNightAuto;
+    ToolStripMenuItem menuNight, menuNightAuto, menuNightGood, menuNightBad;
+    Button btnNightStarts, btnDayStarts, btnNightGood, btnNightBad;
+    FlowLayoutPanel nightAskRow;
+    Label lblNightAsk;
 
     static readonly TimeSpan NightBreak = TimeSpan.FromHours(5);   // a break this long can start a new day...
     static readonly TimeSpan AwakeBefore = TimeSpan.FromHours(10); // ...if you had been up this long before it,
-    static readonly TimeSpan OldDay = TimeSpan.FromHours(20);      // or the day was this old anyway
+    static readonly TimeSpan OldDay = TimeSpan.FromHours(20);      // and once the day is this old,
+    static readonly TimeSpan ShortBreak = TimeSpan.FromHours(2);   // a break this long is enough (a short sleep)
     const int DefaultOnMinutes = 12 * 60;                          // until it has learned: 12 hours into your day
+    static readonly TimeSpan TooSoon = TimeSpan.FromMinutes(15);   // you undo what it did by itself within this: it was wrong
+    DateTime nightAutoOffAt = DateTime.MinValue;                   // when it last went off by itself today (own clock)
+    static readonly TimeSpan Slip = TimeSpan.FromMinutes(5);       // on and off again yourself within this: a slip
+    List<int> onUndo;                                              // the on-times before it learned today's, to take back
+    long onUndoDay;
+    int onUndoDayOn;
+    int nightLastAuto;                                             // what it last did by itself, for Good/Bad time:
+                                                                   // 0 nothing to ask about, 1 came on, 2 went off
+    int nightLastAutoLen;                                          // minutes it had been on when it went off by itself
 
+    // Moments on Idle Sleep's own clock (never the PC's clock: see NightPlan.Now).
     static DateTime Utc(long ticks) { return new DateTime(ticks, DateTimeKind.Utc); }
+    DateTime NightNow() { return Utc(night.Now()); }
 
-    int OnMinutes() { int m = NightPlan.Average(night.OnTimes); return m < 0 ? DefaultOnMinutes : m; }
+    int OnMinutes() { int m = NightPlan.Middle(night.OnTimes); return m < 0 ? DefaultOnMinutes : m; }
+
+    // How long it stays on by itself (-1 = not learned yet, NightPlan.TillBed = until your day ends).
+    int OnLength() { return NightPlan.Middle(night.Lengths); }
+    static bool GoesOffByItself(int len) { return len > 0 && len < NightPlan.TillBed; }
 
     // Every second, with how long ago the PC was really used (mouse, keyboard or controller).
     void NightTick(uint realMs)
     {
-        DateTime now = DateTime.UtcNow;
+        DateTime now = NightNow();
         if (realMs < 3000u) NightUse(now - TimeSpan.FromMilliseconds(realMs));
+        NoteKeptOn();
         if (settings.NightAuto && night.DayStart != 0)
         {
             TimeSpan into = now - Utc(night.DayStart);
-            int len = NightPlan.Average(night.Lengths);
+            int len = OnLength();
             if (!night.On && night.FirstOnAt == 0 && night.NoAutoOnDay != night.DayStart
                     && into >= TimeSpan.FromMinutes(OnMinutes()) && into < TimeSpan.FromHours(24))
+            {
                 NightSwitch(true, false, "by itself, " + Span(into) + " into your day");
-            else if (night.On && night.FirstOnAt != 0 && len > 0 && night.NoAutoOffDay != night.DayStart
+                nightLastAuto = 1;
+            }
+            else if (night.On && night.FirstOnAt != 0 && GoesOffByItself(len) && night.NoAutoOffDay != night.DayStart
                     && now - Utc(night.FirstOnAt) >= TimeSpan.FromMinutes(len))
+            {
                 NightSwitch(false, false, "by itself, after " + Span(TimeSpan.FromMinutes(len)));
+                nightAutoOffAt = now;
+                nightLastAuto = 2;
+                nightLastAutoLen = len;
+            }
         }
         UpdateNightText(now);
     }
 
+    // It came on by itself and you kept using the PC with it on: that counts as a yes for that point in your day.
+    void NoteKeptOn()
+    {
+        if (!night.On || !night.FirstOnWasAuto || night.FirstOnAt == 0 || night.DayStart == 0
+                || night.OnTimesDay == night.DayStart || night.LastUse - night.FirstOnAt < TooSoon.Ticks) return;
+        if (LearnOnTime(Utc(night.FirstOnAt)))
+            Log("Night light: you left it on, so it learned: on " + Span(Utc(night.FirstOnAt) - Utc(night.DayStart)) + " into your day is right");
+    }
+
+    // Learns this moment as when you like it to come on (one per day: replaces today's). Remembers how it
+    // was before, so a slip or "Bad time" can take it back. False if too early or late in the day to count.
+    bool LearnOnTime(DateTime at)
+    {
+        if (night.DayStart == 0) return false;
+        TimeSpan into = at - Utc(night.DayStart);
+        if (into < TimeSpan.FromMinutes(30) || into >= TimeSpan.FromHours(24)) return false;
+        NightPlan.Day today = night.Today();
+        onUndo = new List<int>(night.OnTimes);
+        onUndoDay = night.OnTimesDay;
+        onUndoDayOn = today == null ? -1 : today.On;
+        night.Add(night.OnTimes, ref night.OnTimesDay, (int)into.TotalMinutes);
+        night.Record(true, (int)into.TotalMinutes);
+        night.Save();
+        return true;
+    }
+
+    // Takes back the on-time it learned today (after a slip or "Bad time").
+    void TakeBackOnTime()
+    {
+        if (onUndo == null) return;
+        night.OnTimes = onUndo;
+        night.OnTimesDay = onUndoDay;
+        NightPlan.Day today = night.Today();
+        if (today != null)
+        {
+            today.On = onUndoDayOn;
+            if (today.On < 0 && today.Length < 0) night.Days.Remove(today);
+        }
+        onUndo = null;
+    }
+
+    // Takes back a first on of the day that you undid straight away, and anything it learned from it.
+    void TakeBackSlip()
+    {
+        night.FirstOnAt = 0;
+        night.FirstOnWasAuto = false;
+        TakeBackOnTime();
+    }
+
+    // Switches it straight away without learning anything (the caller has done that).
+    void NightSet(bool on, string why)
+    {
+        nightLastAuto = 0;
+        nightAutoOffAt = DateTime.MinValue;
+        night.On = on;
+        nightTarget = on ? 1 : 0;
+        nightStep = 1 / 15.0;
+        night.Save();
+        Log("Night light " + (on ? "on" : "off") + " (" + why + ")");
+        UpdateNightText(NightNow());
+    }
+
+    // "My night starts now": on now, and this is when you like it to come on.
+    void NightStartsNow(string how)
+    {
+        DateTime now = NightNow();
+        string learned = LearnOnTime(now) ? "; learned: on " + Span(now - Utc(night.DayStart)) + " into your day" : "";
+        onUndo = null; // on purpose, so nothing to take back
+        night.FirstOnAt = now.Ticks;
+        night.FirstOnWasAuto = false;
+        NightSet(true, "you said your night starts now, " + how + learned);
+    }
+
+    // "My day starts now": you are up for a new day (after a short sleep, or one it did not notice).
+    void DayStartsNow(string how)
+    {
+        NewDay(NightNow(), "you said your day starts now, " + how);
+        if (night.On) NightSet(false, "you started a new day");
+        else nightStep = 1 / 15.0;
+        UpdateNightText(NightNow());
+    }
+
+    // "Good time": what it just did by itself was right. It counts as a yes straight away.
+    void NightGood(string how)
+    {
+        string learned = "";
+        if (nightLastAuto == 1 && night.On && night.FirstOnAt != 0 && night.OnTimesDay != night.DayStart
+                && LearnOnTime(Utc(night.FirstOnAt)))
+            learned = "; learned: on " + Span(Utc(night.FirstOnAt) - Utc(night.DayStart)) + " into your day is right";
+        else if (nightLastAuto == 2 && !night.On && nightLastAutoLen > 0)
+        {
+            night.Add(night.Lengths, ref night.LengthsDay, nightLastAutoLen);
+            night.Record(false, nightLastAutoLen);
+            night.Save();
+            learned = "; learned: on for " + Span(TimeSpan.FromMinutes(nightLastAutoLen)) + " is right";
+        }
+        Log("Night light: you said it " + (nightLastAuto == 1 ? "came on" : "went off") + " at a good time, " + how + learned);
+        nightLastAuto = 0;
+        UpdateNightText(NightNow());
+    }
+
+    // "Bad time": undoes what it just did by itself, and learns from it.
+    void NightBad(string how)
+    {
+        if (nightLastAuto == 1 && night.On)
+        {
+            // Came on too early: off again, it waits for you today and learns when you turn it on.
+            if (night.FirstOnWasAuto) TakeBackOnTime();
+            night.FirstOnAt = 0;
+            night.FirstOnWasAuto = false;
+            night.NoAutoOnDay = night.DayStart;
+            NightSet(false, "you said it came on at a bad time, " + how + "; too early, so it waits for you today");
+        }
+        else if (nightLastAuto == 2 && !night.On)
+        {
+            // Went off too soon: back on, and it learns to stay on until bed.
+            LearnTillBed();
+            night.NoAutoOffDay = night.DayStart;
+            NightSet(true, "you said it went off at a bad time, " + how + "; learned: on until bed");
+        }
+        nightLastAuto = 0;
+        UpdateNightText(NightNow());
+    }
+
+    // You went to bed with it on, or put it back on just after it went off by itself: from now on it
+    // learns to stay on until your day ends. Turning it off yourself later today replaces this.
+    void LearnTillBed()
+    {
+        night.Add(night.Lengths, ref night.LengthsDay, NightPlan.TillBed);
+        night.Record(false, NightPlan.TillBed);
+    }
+
     // The PC was used at this moment. Coming back after a long break (like a night's sleep) starts a new day,
     // unless the break came early in the day (out at work): then it is the same day carrying on.
+    // Once your day has run long, a shorter break (a short sleep) is enough.
     void NightUse(DateTime at)
     {
         if (night.LastUse != 0)
         {
             DateTime last = Utc(night.LastUse);
             TimeSpan away = at - last;
-            if (away >= NightBreak)
+            if (away >= ShortBreak)
             {
                 DateTime start = Utc(night.DayStart);
-                if (night.DayStart == 0 || last - start >= AwakeBefore || at - start >= OldDay) NewDay(at, away);
+                bool longDay = night.DayStart != 0 && at - start >= OldDay;
+                if (longDay || (away >= NightBreak && (night.DayStart == 0 || last - start >= AwakeBefore)))
+                    NewDay(at, "back after " + Span(away) + " away");
             }
         }
         if (at.Ticks > night.LastUse) night.LastUse = at.Ticks;
@@ -2660,9 +3551,23 @@ class MainForm : Form
         if (nightSaveTick == 0 || tick - nightSaveTick >= 60000u) { nightSaveTick = tick == 0 ? 1 : tick; night.Save(); }
     }
 
-    void NewDay(DateTime at, TimeSpan away)
+    void NewDay(DateTime at, string why)
     {
-        Log("Night light: new day (back after " + Span(away) + " away)");
+        // Still on from the day that just ended: you kept it on until bed.
+        if (night.On && night.FirstOnAt != 0 && night.DayStart != 0)
+        {
+            NoteKeptOn();
+            if (night.LengthsDay != night.DayStart || night.Lengths.Count == 0
+                    || night.Lengths[night.Lengths.Count - 1] != NightPlan.TillBed)
+            {
+                LearnTillBed();
+                Log("Night light: it was still on when your day ended, so it learned: on until bed");
+            }
+        }
+        nightAutoOffAt = DateTime.MinValue;
+        nightLastAuto = 0;
+        onUndo = null;
+        Log("Night light: new day (" + why + ")");
         night.DayStart = at.Ticks;
         night.FirstOnAt = 0;
         night.FirstOnWasAuto = false;
@@ -2674,7 +3579,8 @@ class MainForm : Form
     void NightSwitch(bool on, bool byYou, string why)
     {
         if (on == night.On) return;
-        DateTime now = DateTime.UtcNow;
+        if (byYou) nightLastAuto = 0; // switching it yourself answers "was that a good time?"
+        DateTime now = NightNow();
         string learned = "";
         if (on)
         {
@@ -2682,35 +3588,51 @@ class MainForm : Form
             {
                 night.FirstOnAt = now.Ticks;
                 night.FirstOnWasAuto = !byYou;
-                TimeSpan into = now - Utc(night.DayStart);
-                if (byYou && night.DayStart != 0 && into >= TimeSpan.FromMinutes(30) && into < TimeSpan.FromHours(24))
-                {
-                    night.Add(night.OnTimes, ref night.OnTimesDay, (int)into.TotalMinutes);
-                    learned = "; learned: on " + Span(into) + " into your day";
-                }
+                onUndo = null;
+                if (byYou && LearnOnTime(now)) learned = "; learned: on " + Span(now - Utc(night.DayStart)) + " into your day";
             }
             // On again later the same day: it stays on until you turn it off or your next day starts.
-            else if (byYou) night.NoAutoOffDay = night.DayStart;
+            else if (byYou)
+            {
+                night.NoAutoOffDay = night.DayStart;
+                // Back on just after it went off by itself: it went off too soon.
+                if (nightAutoOffAt != DateTime.MinValue && now - nightAutoOffAt < TooSoon)
+                {
+                    LearnTillBed();
+                    learned = "; it went off too soon, so it learned: on until bed";
+                }
+            }
+            nightAutoOffAt = DateTime.MinValue;
         }
         else if (byYou)
         {
+            bool slip = false;
             if (night.FirstOnAt != 0)
             {
                 TimeSpan len = now - Utc(night.FirstOnAt);
-                if (night.FirstOnWasAuto && len < TimeSpan.FromMinutes(15))
+                if (night.FirstOnWasAuto && len < TooSoon)
                 {
                     // Turned off just after it came on by itself: too early. It waits for you today,
                     // and learns the time you turn it on yourself.
                     night.FirstOnAt = 0;
                     learned = "; too early, so it waits for you today";
                 }
-                else if (len >= TimeSpan.FromMinutes(5))
+                else if (!night.FirstOnWasAuto && len < Slip)
+                {
+                    // You switched it on and straight back off: a slip. Forget it, so it still comes on
+                    // by itself today and learns when you really turn it on.
+                    TakeBackSlip();
+                    slip = true;
+                    learned = "; straight back off, so it forgets that and carries on as before";
+                }
+                else if (len >= Slip)
                 {
                     night.Add(night.Lengths, ref night.LengthsDay, (int)Math.Min(1440, len.TotalMinutes));
+                    night.Record(false, (int)Math.Min(1440, len.TotalMinutes));
                     learned = "; learned: on for " + Span(len);
                 }
             }
-            night.NoAutoOnDay = night.DayStart; // it does not come back on by itself today
+            if (!slip) night.NoAutoOnDay = night.DayStart; // it does not come back on by itself today
         }
         night.On = on;
         nightTarget = on ? 1 : 0;
@@ -2738,7 +3660,7 @@ class MainForm : Form
             MessageBox.Show("Done. Restart the PC and the night light can go to full strength.", "Idle Sleep");
         }
         else MessageBox.Show("Windows would not let Idle Sleep change the setting.", "Idle Sleep");
-        UpdateNightText(DateTime.UtcNow);
+        UpdateNightText(NightNow());
     }
 
     void NightStrengthChanged()
@@ -2759,27 +3681,24 @@ class MainForm : Form
         if (menuNight.Text != b) menuNight.Text = b;
         lblNightStrength.Text = trkNight.Value + "%";
 
-        int len = NightPlan.Average(night.Lengths);
+        int len = OnLength();
         string s;
         if (!settings.NightAuto)
             s = night.On ? "On. Only by hand (tick the box to let it go off by itself)." : "Only by hand. Tick the box to let it come on by itself.";
+        // No times or countdowns anywhere: only what it will do.
         else if (night.DayStart == 0)
-            s = night.On ? "On. Learning starts after your first long break (5+ hours, like a night's sleep)."
-                         : "Learning starts after your first long break (5+ hours, like a night's sleep).";
+            s = night.On ? "On. Learning starts after your first long break, like a night's sleep."
+                         : "Learning starts after your first long break, like a night's sleep.";
         else if (night.On)
         {
-            if (night.FirstOnAt != 0 && len > 0 && night.NoAutoOffDay != night.DayStart)
-            {
-                TimeSpan left = Utc(night.FirstOnAt).AddMinutes(len) - now;
-                s = left.TotalMinutes >= 1 ? "On. Goes off by itself in about " + Span(left) + "." : "On. Going off now.";
-            }
+            if (night.FirstOnAt != 0 && GoesOffByItself(len) && night.NoAutoOffDay != night.DayStart)
+                s = "On. Goes off by itself when it has been on as long as you usually like.";
             else s = "On until you turn it off, or your next day starts.";
         }
         else if (night.FirstOnAt == 0 && night.NoAutoOnDay != night.DayStart)
         {
-            TimeSpan left = Utc(night.DayStart).AddMinutes(OnMinutes()) - now;
             if (now - Utc(night.DayStart) >= TimeSpan.FromHours(24)) s = "Off. Waiting for your next day to start.";
-            else s = left.TotalMinutes >= 1 ? "Off. Comes on by itself in about " + Span(left) + "." : "Off. Coming on now.";
+            else s = "Off. Comes on by itself at your usual point in the day.";
         }
         else s = "Off for the rest of today. It comes on again in your next day.";
         // Past Windows' limit: offer to lift it; once lifted, it only counts after a restart.
@@ -2791,14 +3710,27 @@ class MainForm : Form
         if (btnNightLimit.Visible == gammaRaised) btnNightLimit.Visible = !gammaRaised;
         if (lblNight.Text != s) lblNight.Text = s;
 
-        string l = "Comes on " + Span(TimeSpan.FromMinutes(OnMinutes())) + " into your day"
-            + (night.OnTimes.Count == 0 ? " (not learned yet)." : " (learned " + Times(night.OnTimes.Count) + ").")
-            + "\nStays on " + (len <= 0 ? "until your next day starts (not learned yet)."
-                                        : Span(TimeSpan.FromMinutes(len)) + " (learned " + Times(night.Lengths.Count) + ").");
+        // Just switched by itself: ask if that was a good time (until you answer, switch it, or a new day starts).
+        bool ask = nightLastAuto != 0;
+        if (nightAskRow.Visible != ask) nightAskRow.Visible = ask;
+        if (menuNightGood.Visible != ask) menuNightGood.Visible = ask;
+        if (menuNightBad.Visible != ask) menuNightBad.Visible = ask;
+        string did = nightLastAuto == 2 ? "go off" : "come on";
+        string q = nightLastAuto == 2 ? "It went off by itself. Right time?" : "It came on by itself. Right time?";
+        if (lblNightAsk.Text != q) lblNightAsk.Text = q;
+        if (menuNightGood.Text != "Good time to " + did) menuNightGood.Text = "Good time to " + did;
+        if (menuNightBad.Text != "Bad time to " + did) menuNightBad.Text = "Bad time to " + did;
+
+        int days = 0;
+        foreach (var d in night.Days) if (d.On >= 0 || d.Length >= 0) days++;
+        days = Math.Max(days, Math.Max(night.OnTimes.Count, night.Lengths.Count));
+        string l = days == 0
+            ? "Nothing learned yet. It learns from what you do with it each day."
+            : "Learned so far from " + Times(days) + ".";
         if (lblNightLearned.Text != l) lblNightLearned.Text = l;
     }
 
-    static string Times(int n) { return "from " + n + (n == 1 ? " time" : " times"); }
+    static string Times(int n) { return n + (n == 1 ? " day" : " days"); }
 
     // "45 min", "3 h", "12 h 30 min".
     static string Span(TimeSpan t)
@@ -2917,6 +3849,7 @@ class MainForm : Form
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
         if (e.CloseReason == CloseReason.WindowsShutDown) windowsEnding = true;
+        SaveWindowSize();
         if (!reallyExit && e.CloseReason == CloseReason.UserClosing)
         {
             e.Cancel = true;
@@ -2940,6 +3873,7 @@ class MainForm : Form
         // Normal colours while Idle Sleep is not running; it remembers whether the night light was on.
         NightFilter.Restore();
         night.Save();
+        UnmuteIfWeMuted("Idle Sleep closed");
         tray.Visible = false;
         tray.Dispose();
         if (warning != null) warning.Dispose();
@@ -3083,19 +4017,6 @@ class MainForm : Form
     static uint Since(uint now, uint tick)
     {
         return (int)(now - tick) >= 0 ? now - tick : 0;
-    }
-
-    static string Fmt(uint ms)
-    {
-        var t = TimeSpan.FromMilliseconds(ms);
-        if (t.TotalHours >= 1) return string.Format("{0}:{1:00}:{2:00}", (int)t.TotalHours, t.Minutes, t.Seconds);
-        return string.Format("{0}:{1:00}", t.Minutes, t.Seconds);
-    }
-
-    static string FmtShort(uint ms)
-    {
-        if (ms < 60000) return (int)Math.Ceiling(ms / 1000.0) + " sec";
-        return (int)Math.Ceiling(ms / 60000.0) + " min";
     }
 
     static Icon MakeMoonIcon(bool on)
